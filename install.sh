@@ -10,7 +10,7 @@ set -o pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="1.3.2"
 REPO_RAW_URL="https://raw.githubusercontent.com/mahenryqiu/newonekey/main/install.sh"
 XUI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
 
@@ -1036,10 +1036,13 @@ EOF
 release_temp_443() {
   require_root
   local found=0
+  local modified_files=()
   shopt -s nullglob
   for f in "${NGINX_CONF_DIR}"/*.conf; do
     if grep -q "# newonekey-temp-443" "${f}"; then
       found=1
+      cp -a "${f}" "${f}.temp443.bak"
+      modified_files+=("${f}")
       sed -i '/# newonekey-temp-443/d' "${f}"
       print_ok "已移除临时 443 监听：${f}"
     fi
@@ -1053,13 +1056,25 @@ release_temp_443() {
 
   nginx -t || die "Nginx 配置检测失败，请检查 ${NGINX_CONF_DIR}"
   systemctl reload nginx || systemctl restart nginx
-  print_ok "Nginx 已释放 443 端口，仅保留本机回落监听"
+  print_ok "Nginx 已释放 443 端口，正在重启 3x-ui 接管 443..."
 
   if systemctl list-unit-files 2>/dev/null | grep -q '^x-ui\.service'; then
     systemctl restart x-ui
     sleep 2
-    print_ok "已重启 3x-ui，当前 443 端口监听状态："
-    ss -tulnp 2>/dev/null | grep -E '[:.]443[[:space:]]' || print_warn "443 尚未监听，请确认已在 3x-ui 中启用了 443 端口的 REALITY 入站"
+    if ss -tulnp 2>/dev/null | grep -qE '[:.]443[[:space:]]'; then
+      for f in "${modified_files[@]}"; do rm -f "${f}.temp443.bak"; done
+      print_ok "移交成功！当前 443 端口监听状态："
+      ss -tulnp 2>/dev/null | grep -E '[:.]443[[:space:]]'
+    else
+      print_warn "检测到 3x-ui 尚未在 443 端口监听（可能还未在面板中创建/启用 443 的 REALITY 入站）"
+      print_warn "为防止面板失联，已自动恢复 Nginx 临时 443 监听！请先在面板建好 443 REALITY 入站后再执行菜单 5。"
+      for f in "${modified_files[@]}"; do
+        mv -f "${f}.temp443.bak" "${f}"
+      done
+      nginx -t && systemctl reload nginx
+    fi
+  else
+    for f in "${modified_files[@]}"; do rm -f "${f}.temp443.bak"; done
   fi
 }
 
