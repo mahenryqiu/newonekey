@@ -10,7 +10,7 @@ set -o pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-SCRIPT_VERSION="1.3.2"
+SCRIPT_VERSION="2.0.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/mahenryqiu/newonekey/main/install.sh"
 XUI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
 
@@ -118,6 +118,7 @@ validate_port() {
 check_port_available() {
   local port="$1"
   local bind_desc="${2:-端口}"
+  local allow_nginx="${3:-no}"
   local listeners=""
 
   if command -v ss >/dev/null 2>&1; then
@@ -126,8 +127,12 @@ check_port_available() {
     listeners="$(lsof -i:"${port}" -sTCP:LISTEN 2>/dev/null || true)"
   fi
 
+  if [[ "${allow_nginx}" == "yes" && -n "${listeners}" ]]; then
+    listeners="$(echo "${listeners}" | grep -v '"nginx"' | grep -v '^nginx ' || true)"
+  fi
+
   if [[ -n "${listeners}" ]]; then
-    print_warn "${bind_desc} ${port} 当前已被占用："
+    print_warn "${bind_desc} ${port} 当前已被其他进程占用："
     echo "${listeners}"
     read -rp "是否仍要继续？(y/N): " cont
     case "${cont}" in
@@ -571,7 +576,7 @@ issue_ssl_cert() {
   else
     CERT_METHOD="http"
     check_firewall_hint 80
-    if ! check_port_available 80 "HTTP 80"; then
+    if ! check_port_available 80 "HTTP 80" "yes"; then
       die "已取消证书申请"
     fi
 
@@ -790,26 +795,31 @@ EOF
 }
 
 #====================================================
-# 3. Add REALITY Fallback + 3x-ui Panel/Sub Reverse Proxy
+# 4. Add Main Site (Permanent 443) + 3x-ui Panel/Sub Proxy + REALITY Target
 #====================================================
 add_reality_site() {
   require_root
   require_nginx
 
   echo ""
-  echo -e "${BLUE}=== 新增 REALITY 自建回落站 + 3x-ui 面板/订阅反代 ===${PLAIN}"
-  read -rp "请输入你的域名 (例如 site.example.com): " domain
+  echo -e "${BLUE}=== 新增主站 (443 永久在线) + 3x-ui 面板反代 + REALITY 自建回落目标 ===${PLAIN}"
+  read -rp "请输入你的域名 (例如 bee.example.com): " domain
   validate_domain "${domain}" || die "域名格式不正确：${domain}"
 
   check_domain_dns "${domain}" || die "已取消配置"
 
-  read -rp "Nginx 本机回落端口 (供 3x-ui REALITY dest 连接，默认 8443): " fallback_port
-  fallback_port="${fallback_port:-8443}"
-  validate_port "${fallback_port}" || die "端口无效：${fallback_port}"
-  if [[ "${fallback_port}" == "443" ]]; then
-    print_warn "443 端口需留给 3x-ui REALITY 直接监听，强烈建议本机回落端口改为 8443 等非 443 端口！"
-    read -rp "确认仍要设为 443 吗？(y/N): " confirm_443
-    [[ "${confirm_443}" =~ ^[yY]$ ]] || die "请重新运行并设置非 443 回落端口（如 8443）"
+  if ! check_port_available 443 "HTTPS 443" "yes"; then
+    die "443 端口被非 Nginx 进程占用，已取消配置"
+  fi
+
+  read -rp "计划给 3x-ui REALITY 节点使用的公网端口 (非 443，默认 8443): " reality_port
+  reality_port="${reality_port:-8443}"
+  validate_port "${reality_port}" || die "端口无效：${reality_port}"
+  if [[ "${reality_port}" == "443" ]]; then
+    print_warn "443 端口将由 Nginx 永久监听以保证网站和 3x-ui 面板永不失联，建议 REALITY 改用 8443 等非 443 端口！"
+    read -rp "请重新输入 REALITY 端口 (默认 8443): " reality_port
+    reality_port="${reality_port:-8443}"
+    validate_port "${reality_port}" || die "端口无效：${reality_port}"
   fi
 
   # 3x-ui panel reverse proxy
@@ -848,18 +858,7 @@ add_reality_site() {
   # Generate unique camouflage static site
   generate_static_site "${domain}"
 
-  # Check if port 443 is currently unoccupied (chicken-and-egg before first REALITY inbound)
-  local temp_443="n"
-  if ! ss -tulnp 2>/dev/null | grep -qE '[:.]443[[:space:]]'; then
-    echo ""
-    print_warn "检测到公网 443 端口当前尚未被 3x-ui REALITY 监听。"
-    read -rp "是否让 Nginx 临时监听 443，以便你直接浏览器访问 https://${domain}${panel_path:-/} 建好 REALITY 入站？(Y/n): " ans_temp443
-    if [[ ! "${ans_temp443}" =~ ^[nN]$ ]]; then
-      temp_443="y"
-    fi
-  fi
-
-  # Build final Nginx config
+  # Build final Nginx config (Nginx permanently listens on 443)
   local conf_file="${NGINX_CONF_DIR}/${domain}.conf"
   local cert_dir="${SSL_ROOT}/${domain}"
   local site_dir="${SITES_ROOT}/${domain}"
@@ -867,20 +866,18 @@ add_reality_site() {
   local sub_path_no_slash="${sub_path%/}"
 
   {
-    echo "# newonekey-type: reality-fallback"
+    echo "# newonekey-type: main-reality-target"
     echo "# newonekey-domain: ${domain}"
     echo "# newonekey-cert-method: ${CERT_METHOD}"
-    echo "# newonekey-fallback-port: ${fallback_port}"
+    echo "# newonekey-listen-port: 443"
+    echo "# newonekey-reality-port: ${reality_port}"
     [[ "${enable_panel}" == "y" ]] && echo "# newonekey-panel: 127.0.0.1:${panel_port}${panel_path}"
     [[ "${enable_sub}" == "y" ]] && echo "# newonekey-sub: 127.0.0.1:${sub_port}${sub_path}"
     echo ""
-    echo "server {"
-    echo "    listen 127.0.0.1:${fallback_port} ssl;"
-    if [[ "${temp_443}" == "y" ]]; then
-      echo "    listen 443 ssl; # newonekey-temp-443"
-      echo "    listen [::]:443 ssl; # newonekey-temp-443"
-    fi
     cat <<EOF
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
     http2 on;
     server_name ${domain};
 
@@ -976,7 +973,7 @@ EOF
 
   nginx -t || die "生成的 Nginx 配置校验失败：${conf_file}"
   systemctl reload nginx || systemctl restart nginx
-  check_firewall_hint 443
+  check_firewall_hint 443 "${reality_port}"
 
   # Optionally sync 3x-ui panel settings directly via CLI (no HTTP login needed!)
   if [[ "${enable_panel}" == "y" && -x /usr/local/x-ui/x-ui ]]; then
@@ -993,89 +990,27 @@ EOF
 
   echo ""
   echo -e "${GREEN}==================== 配置完成 ====================${PLAIN}"
-  echo -e "Nginx 配置文件 : ${BLUE}${conf_file}${PLAIN}"
+  echo -e "Nginx 配置文件 : ${BLUE}${conf_file}${PLAIN} (永久监听 443，永不失联)"
   echo -e "静态网站目录   : ${BLUE}${site_dir}${PLAIN} (可随意替换为你自己的网页)"
   echo -e "ACME 隔离目录  : ${BLUE}${ACME_WEBROOT}${PLAIN} (勿删，与网站完全隔离)"
   echo -e "证书存放路径   : ${BLUE}${cert_dir}/${PLAIN}"
-  echo ""
-  echo -e "${YELLOW}>>> 请在 3x-ui 面板中按以下参数配置 VLESS-REALITY 入站：${PLAIN}"
-  echo -e "  监听端口 (Port)        : ${GREEN}443${PLAIN}"
-  echo -e "  安全 (Security)        : ${GREEN}Reality${PLAIN}"
-  echo -e "  目标网站 (Target/Dest) : ${GREEN}127.0.0.1:${fallback_port}${PLAIN}"
-  echo -e "  可选域名 (Server Names): ${GREEN}${domain}${PLAIN}"
-  echo -e "  Xver                   : ${GREEN}0${PLAIN}"
+  echo -e "静态站访问地址 : ${BLUE}https://${domain}${PLAIN}"
   if [[ "${enable_panel}" == "y" ]]; then
-    echo ""
-    echo -e "${YELLOW}>>> 3x-ui 面板反代设置（面板设置 -> 面板配置）：${PLAIN}"
-    echo -e "  面板监听 IP   : ${GREEN}127.0.0.1${PLAIN}（隐藏公网端口）"
-    echo -e "  面板监听端口  : ${GREEN}${panel_port}${PLAIN}"
-    echo -e "  面板根路径    : ${GREEN}${panel_path}${PLAIN}"
-    echo -e "  面板 TLS 证书 : ${GREEN}留空关闭${PLAIN}（由 Nginx 终止 TLS）"
-    echo -e "  浏览器访问地址: ${BLUE}https://${domain}${panel_path}${PLAIN}"
+    echo -e "3x-ui 面板地址 : ${BLUE}https://${domain}${panel_path}${PLAIN}"
   fi
   if [[ "${enable_sub}" == "y" ]]; then
-    echo ""
-    echo -e "${YELLOW}>>> 3x-ui 订阅反代设置（面板设置 -> 订阅设置）：${PLAIN}"
-    echo -e "  订阅监听 IP   : ${GREEN}127.0.0.1${PLAIN}"
-    echo -e "  订阅监听端口  : ${GREEN}${sub_port}${PLAIN}"
-    echo -e "  订阅根路径    : ${GREEN}${sub_path}${PLAIN}"
-    echo -e "  订阅 URL 域名 : ${BLUE}https://${domain}${sub_path}${PLAIN}"
+    echo -e "3x-ui 订阅地址 : ${BLUE}https://${domain}${sub_path}${PLAIN}"
   fi
-  if [[ "${temp_443}" == "y" ]]; then
-    echo ""
-    echo -e "${YELLOW}>>> 临时 443 模式已开启：${PLAIN}"
-    echo -e "  1. 现在即可直接打开 ${BLUE}https://${domain}${panel_path:-/}${PLAIN} 登录 3x-ui，建好上述 443 REALITY 入站并保存。"
-    echo -e "  2. 建好后，回到本脚本运行菜单 ${GREEN}[5. 释放 Nginx 临时 443 端口给 3x-ui REALITY]${PLAIN}，即可无缝移交 443 端口！"
-  fi
+  echo ""
+  echo -e "${YELLOW}>>> 现在可直接打开面板，按以下参数创建 VLESS-REALITY 入站：${PLAIN}"
+  echo -e "  协议 (Protocol)        : ${GREEN}vless${PLAIN}"
+  echo -e "  监听端口 (Port)        : ${GREEN}${reality_port}${PLAIN}"
+  echo -e "  客户端流控 (Flow)      : ${GREEN}xtls-rprx-vision${PLAIN}"
+  echo -e "  安全 (Security)        : ${GREEN}Reality${PLAIN}"
+  echo -e "  目标网站 (Target/Dest) : ${GREEN}127.0.0.1:443${PLAIN}"
+  echo -e "  可选域名 (Server Names): ${GREEN}${domain}${PLAIN}"
+  echo -e "  Xver                   : ${GREEN}0${PLAIN}"
   echo -e "${GREEN}==================================================${PLAIN}"
-}
-
-#====================================================
-# Release Temporary Nginx 443 Port for 3x-ui REALITY
-#====================================================
-release_temp_443() {
-  require_root
-  local found=0
-  local modified_files=()
-  shopt -s nullglob
-  for f in "${NGINX_CONF_DIR}"/*.conf; do
-    if grep -q "# newonekey-temp-443" "${f}"; then
-      found=1
-      cp -a "${f}" "${f}.temp443.bak"
-      modified_files+=("${f}")
-      sed -i '/# newonekey-temp-443/d' "${f}"
-      print_ok "已移除临时 443 监听：${f}"
-    fi
-  done
-  shopt -u nullglob
-
-  if [[ "${found}" -eq 0 ]]; then
-    print_warn "未检测到带有临时 443 标记的 Nginx 配置"
-    return 0
-  fi
-
-  nginx -t || die "Nginx 配置检测失败，请检查 ${NGINX_CONF_DIR}"
-  systemctl reload nginx || systemctl restart nginx
-  print_ok "Nginx 已释放 443 端口，正在重启 3x-ui 接管 443..."
-
-  if systemctl list-unit-files 2>/dev/null | grep -q '^x-ui\.service'; then
-    systemctl restart x-ui
-    sleep 2
-    if ss -tulnp 2>/dev/null | grep -qE '[:.]443[[:space:]]'; then
-      for f in "${modified_files[@]}"; do rm -f "${f}.temp443.bak"; done
-      print_ok "移交成功！当前 443 端口监听状态："
-      ss -tulnp 2>/dev/null | grep -E '[:.]443[[:space:]]'
-    else
-      print_warn "检测到 3x-ui 尚未在 443 端口监听（可能还未在面板中创建/启用 443 的 REALITY 入站）"
-      print_warn "为防止面板失联，已自动恢复 Nginx 临时 443 监听！请先在面板建好 443 REALITY 入站后再执行菜单 5。"
-      for f in "${modified_files[@]}"; do
-        mv -f "${f}.temp443.bak" "${f}"
-      done
-      nginx -t && systemctl reload nginx
-    fi
-  else
-    for f in "${modified_files[@]}"; do rm -f "${f}.temp443.bak"; done
-  fi
 }
 
 #====================================================
@@ -1095,33 +1030,11 @@ add_proxy_site() {
   read -rp "请输入本机服务端口 (例如 Alist 5244 / Cloudreve 5212): " app_port
   validate_port "${app_port}" || die "本机端口无效：${app_port}"
 
-  echo ""
-  echo -e "请选择 Nginx 监听模式："
-  echo -e "  ${GREEN}1.${PLAIN} 复用 REALITY 443 回落端口 (推荐，监听 127.0.0.1:8443，浏览器直接访问 https://${domain} 无需端口)"
-  echo -e "  ${GREEN}2.${PLAIN} 独立对外 HTTPS 监听端口 (如 443 或 CF 端口 2083/2096/8444)"
-  read -rp "请选择 [1-2] (默认 1): " bind_mode
-  bind_mode="${bind_mode:-1}"
-
-  local listen_directives=""
-  local listen_desc=""
-  local need_fw_port=""
-
-  if [[ "${bind_mode}" == "2" ]]; then
-    read -rp "请输入对外 HTTPS 监听端口 (默认 443): " ext_port
-    ext_port="${ext_port:-443}"
-    validate_port "${ext_port}" || die "端口无效：${ext_port}"
-    if ! check_port_available "${ext_port}" "HTTPS"; then
-      die "已取消配置"
-    fi
-    listen_directives="    listen ${ext_port} ssl;\n    listen [::]:${ext_port} ssl;"
-    listen_desc="对外端口 ${ext_port}"
-    need_fw_port="${ext_port}"
-  else
-    read -rp "请输入与 REALITY 一致的本机回落端口 (默认 8443): " fb_port
-    fb_port="${fb_port:-8443}"
-    validate_port "${fb_port}" || die "端口无效：${fb_port}"
-    listen_directives="    listen 127.0.0.1:${fb_port} ssl;"
-    listen_desc="127.0.0.1:${fb_port} (经 443 REALITY SNI 回落)"
+  read -rp "对外 HTTPS 监听端口 (直接回车默认 443，浏览器访问无需带端口号): " ext_port
+  ext_port="${ext_port:-443}"
+  validate_port "${ext_port}" || die "端口无效：${ext_port}"
+  if ! check_port_available "${ext_port}" "HTTPS" "yes"; then
+    die "已取消配置"
   fi
 
   # Issue SSL cert (sets CERT_METHOD)
@@ -1135,12 +1048,13 @@ add_proxy_site() {
     echo "# newonekey-type: reverse-proxy"
     echo "# newonekey-domain: ${domain}"
     echo "# newonekey-cert-method: ${CERT_METHOD}"
-    echo "# newonekey-listen-desc: ${listen_desc}"
+    echo "# newonekey-listen-port: ${ext_port}"
     echo "# newonekey-proxy: http://127.0.0.1:${app_port}"
     echo ""
-    echo "server {"
-    echo -e "${listen_directives}"
     cat <<EOF
+server {
+    listen ${ext_port} ssl;
+    listen [::]:${ext_port} ssl;
     http2 on;
     server_name ${domain};
 
@@ -1205,15 +1119,15 @@ EOF
 
   nginx -t || die "生成的 Nginx 配置校验失败：${conf_file}"
   systemctl reload nginx || systemctl restart nginx
-  [[ -n "${need_fw_port}" ]] && check_firewall_hint "${need_fw_port}"
+  check_firewall_hint "${ext_port}"
 
   echo ""
   echo -e "${GREEN}==================== 反代站点配置完成 ====================${PLAIN}"
   echo -e "Nginx 配置文件 : ${BLUE}${conf_file}${PLAIN}"
-  echo -e "监听方式       : ${BLUE}${listen_desc}${PLAIN}"
+  echo -e "对外监听端口   : ${BLUE}${ext_port}${PLAIN}"
   echo -e "后端目标       : ${GREEN}http://127.0.0.1:${app_port}${PLAIN}"
   echo -e "大文件上传/WS  : ${GREEN}已开启 (client_max_body_size 0 + WebSocket)${PLAIN}"
-  if [[ "${bind_mode}" == "2" && "${ext_port}" != "443" ]]; then
+  if [[ "${ext_port}" != "443" ]]; then
     echo -e "访问地址       : ${BLUE}https://${domain}:${ext_port}${PLAIN}"
   else
     echo -e "访问地址       : ${BLUE}https://${domain}${PLAIN}"
@@ -1235,10 +1149,10 @@ add_ws_site() {
 
   check_domain_dns "${domain}" || die "已取消配置"
 
-  read -rp "Nginx 对外 HTTPS 监听端口 (如 443 被 REALITY 占用，可选 CF 支持端口 2053/2083/2087/2096/8443，默认 8443): " listen_port
-  listen_port="${listen_port:-8443}"
+  read -rp "Nginx 对外 HTTPS 监听端口 (直接回车默认 443，也可选 CF 端口 2053/2083/2087/2096/8443): " listen_port
+  listen_port="${listen_port:-443}"
   validate_port "${listen_port}" || die "端口无效：${listen_port}"
-  if ! check_port_available "${listen_port}" "HTTPS"; then
+  if ! check_port_available "${listen_port}" "HTTPS" "yes"; then
     die "已取消配置"
   fi
 
@@ -1358,10 +1272,11 @@ list_sites() {
     [[ "${base}" == "00-websocket-map.conf" || "${base}" == "default.conf" ]] && continue
     found=1
     local domain="${base%.conf}"
-    local stype cert_m fb_port l_port l_desc panel ws sub proxy_to
+    local stype cert_m fb_port r_port l_port l_desc panel ws sub proxy_to
     stype="$(grep -m1 '^# newonekey-type:' "${f}" | awk '{print $3}')"
     cert_m="$(grep -m1 '^# newonekey-cert-method:' "${f}" | awk '{print $3}')"
     fb_port="$(grep -m1 '^# newonekey-fallback-port:' "${f}" | awk '{print $3}')"
+    r_port="$(grep -m1 '^# newonekey-reality-port:' "${f}" | awk '{print $3}')"
     l_port="$(grep -m1 '^# newonekey-listen-port:' "${f}" | awk '{print $3}')"
     l_desc="$(grep -m1 '^# newonekey-listen-desc:' "${f}" | cut -d' ' -f3-)"
     panel="$(grep -m1 '^# newonekey-panel:' "${f}" | awk '{print $3}')"
@@ -1370,8 +1285,9 @@ list_sites() {
     proxy_to="$(grep -m1 '^# newonekey-proxy:' "${f}" | awk '{print $3}')"
 
     echo -e "${GREEN}* ${domain}${PLAIN} [${stype:-custom}] (证书: ${cert_m:-unknown})"
-    [[ -n "${fb_port}" ]]  && echo -e "    REALITY 回落目标 : 127.0.0.1:${fb_port}"
     [[ -n "${l_port}" ]]   && echo -e "    HTTPS 监听端口   : ${l_port}"
+    [[ -n "${r_port}" ]]   && echo -e "    REALITY 节点端口 : ${r_port} (Target -> 127.0.0.1:443)"
+    [[ -n "${fb_port}" ]]  && echo -e "    REALITY 回落目标 : 127.0.0.1:${fb_port}"
     [[ -n "${l_desc}" ]]   && echo -e "    监听方式         : ${l_desc}"
     [[ -n "${proxy_to}" ]] && echo -e "    反代后端地址     : ${proxy_to}"
     [[ -n "${panel}" ]]    && echo -e "    3x-ui 面板反代   : ${panel}"
@@ -1451,7 +1367,46 @@ renew_ssl_certs() {
 }
 
 #====================================================
-# 8. Enable Native Kernel BBR
+# 10. Manage UFW Firewall Ports
+#====================================================
+manage_ufw_ports() {
+  require_root
+  if ! command -v ufw >/dev/null 2>&1; then
+    print_warn "当前系统未安装 UFW"
+    return 0
+  fi
+  echo ""
+  echo -e "${BLUE}=== UFW 防火墙端口管理 ===${PLAIN}"
+  ufw status numbered
+  echo ""
+  echo -e "  ${GREEN}1.${PLAIN} 放行指定端口 (TCP+UDP 或仅 TCP)"
+  echo -e "  ${GREEN}2.${PLAIN} 删除指定端口放行规则"
+  echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
+  read -rp "请选择 [0-2]: " ufw_act
+  case "${ufw_act}" in
+    1)
+      read -rp "请输入要放行的端口号 (如 8443): " p
+      validate_port "${p}" || { print_err "端口无效"; return 1; }
+      read -rp "协议 (1=仅TCP, 2=TCP+UDP，默认 1): " proto
+      if [[ "${proto}" == "2" ]]; then
+        ufw allow "${p}" && print_ok "已放行 ${p} (TCP+UDP)"
+      else
+        ufw allow "${p}/tcp" && print_ok "已放行 ${p}/tcp"
+      fi
+      ;;
+    2)
+      read -rp "请输入要取消放行的端口号: " p
+      validate_port "${p}" || { print_err "端口无效"; return 1; }
+      ufw delete allow "${p}/tcp" >/dev/null 2>&1 || true
+      ufw delete allow "${p}" >/dev/null 2>&1 || true
+      print_ok "已清理端口 ${p} 的放行规则"
+      ;;
+    *) ;;
+  esac
+}
+
+#====================================================
+# 11. Enable Native Kernel BBR
 #====================================================
 enable_bbr() {
   require_root
@@ -1517,15 +1472,15 @@ show_menu() {
   echo -e "  Repo: https://github.com/mahenryqiu/newonekey"
   echo -e "${BLUE}=================================================${PLAIN}"
   echo -e "  ${GREEN}1.${PLAIN} Debian/Ubuntu 一键系统更新与安全加固 (Fail2ban/UFW/BBR/自动安全更新)"
-  echo -e "  ${GREEN}2.${PLAIN} 安装 / 更新 3x-ui (MHSanaei/3x-ui 官方脚本)"
+  echo -e "  ${GREEN}2.${PLAIN} 安装 / 更新 3x-ui (MHSanaei/3x-ui 官方脚本 + 设置账号密码)"
   echo -e "  ${GREEN}3.${PLAIN} 安装 Nginx (官方源 + 安全基础配置)"
-  echo -e "  ${GREEN}4.${PLAIN} 新增 REALITY 自建回落站 + 3x-ui 面板/订阅反代"
-  echo -e "  ${GREEN}5.${PLAIN} 释放 Nginx 临时 443 端口给 3x-ui REALITY (建好入站后执行)"
-  echo -e "  ${GREEN}6.${PLAIN} 新增通用反代站点 (Docker / 网盘 / 自建应用，填本机端口即用)"
-  echo -e "  ${GREEN}7.${PLAIN} 新增 VLESS + WS + TLS 节点 Nginx 配置 (备用/过 CDN)"
-  echo -e "  ${GREEN}8.${PLAIN} 查看已配置的 Nginx 站点与反代信息"
-  echo -e "  ${GREEN}9.${PLAIN} 删除指定域名 Nginx 配置（可选清理证书）"
-  echo -e "  ${GREEN}10.${PLAIN} 查看 SSL 证书状态 / 手动触发续期"
+  echo -e "  ${GREEN}4.${PLAIN} 新增主站 + 3x-ui 面板反代 (443 永久在线 + REALITY 自建回落目标)"
+  echo -e "  ${GREEN}5.${PLAIN} 新增通用反代站点 (Docker / 网盘 / 自建应用，填本机端口即用)"
+  echo -e "  ${GREEN}6.${PLAIN} 新增 VLESS + WS + TLS 节点 Nginx 配置 (备用/过 CDN)"
+  echo -e "  ${GREEN}7.${PLAIN} 查看已配置的 Nginx 站点与反代信息"
+  echo -e "  ${GREEN}8.${PLAIN} 删除指定域名 Nginx 配置（可选清理证书）"
+  echo -e "  ${GREEN}9.${PLAIN} 查看 SSL 证书状态 / 手动触发续期"
+  echo -e "  ${GREEN}10.${PLAIN} UFW 防火墙端口管理 (放行/查看新节点端口)"
   echo -e "  ${GREEN}11.${PLAIN} 单独开启原生内核 BBR"
   echo -e "  ${GREEN}12.${PLAIN} 更新本脚本"
   echo -e "  ${GREEN}0.${PLAIN} 退出"
@@ -1536,12 +1491,12 @@ show_menu() {
     2) install_3xui ;;
     3) install_nginx ;;
     4) add_reality_site ;;
-    5) release_temp_443 ;;
-    6) add_proxy_site ;;
-    7) add_ws_site ;;
-    8) list_sites ;;
-    9) delete_site ;;
-    10) renew_ssl_certs ;;
+    5) add_proxy_site ;;
+    6) add_ws_site ;;
+    7) list_sites ;;
+    8) delete_site ;;
+    9) renew_ssl_certs ;;
+    10) manage_ufw_ports ;;
     11) enable_bbr ;;
     12) update_script ;;
     0) exit 0 ;;
