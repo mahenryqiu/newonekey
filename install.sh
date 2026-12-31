@@ -10,7 +10,7 @@ set -o pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 REPO_RAW_URL="https://raw.githubusercontent.com/mahenryqiu/newonekey/main/install.sh"
 XUI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
 
@@ -375,6 +375,39 @@ install_3xui() {
   require_root
   print_ok "即将运行 MHSanaei/3x-ui 官方安装脚本..."
   bash <(curl -fsSL "${XUI_INSTALL_URL}")
+
+  if [[ -x /usr/local/x-ui/x-ui ]]; then
+    echo ""
+    read -rp "是否现在自定义设置 3x-ui 面板登录账号和密码？(Y/n): " set_cred
+    if [[ ! "${set_cred}" =~ ^[nN]$ ]]; then
+      local xui_user="" xui_pass="" xui_pass2=""
+      while [[ -z "${xui_user}" ]]; do
+        read -rp "请输入 3x-ui 登录用户名: " xui_user
+      done
+      while true; do
+        read -rsp "请输入 3x-ui 登录密码（输入时不显示）: " xui_pass
+        echo ""
+        if [[ -z "${xui_pass}" ]]; then
+          print_warn "密码不能为空，请重新输入"
+          continue
+        fi
+        read -rsp "请再次确认密码: " xui_pass2
+        echo ""
+        if [[ "${xui_pass}" != "${xui_pass2}" ]]; then
+          print_warn "两次输入的密码不一致，请重新输入"
+        else
+          break
+        fi
+      done
+
+      if /usr/local/x-ui/x-ui setting -username "${xui_user}" -password "${xui_pass}"; then
+        systemctl restart x-ui
+        print_ok "3x-ui 账号密码已更新（用户名: ${xui_user}）"
+      else
+        print_err "设置账号密码失败，你可稍后手动运行：/usr/local/x-ui/x-ui setting -username <账号> -password <密码>"
+      fi
+    fi
+  fi
 }
 
 #====================================================
