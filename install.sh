@@ -10,7 +10,7 @@ set -o pipefail
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 REPO_RAW_URL="https://raw.githubusercontent.com/mahenryqiu/newonekey/main/install.sh"
 XUI_INSTALL_URL="https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh"
 
@@ -325,7 +325,7 @@ EOF
     {
       echo "# Managed by newonekey"
       echo "PermitEmptyPasswords no"
-      echo "MaxAuthTries 3"
+      echo "MaxAuthTries 6"
       echo "X11Forwarding no"
       echo "ClientAliveInterval 60"
       echo "ClientAliveCountMax 3"
@@ -815,10 +815,23 @@ add_reality_site() {
   # Generate unique camouflage static site
   generate_static_site "${domain}"
 
+  # Check if port 443 is currently unoccupied (chicken-and-egg before first REALITY inbound)
+  local temp_443="n"
+  if ! ss -tulnp 2>/dev/null | grep -qE '[:.]443[[:space:]]'; then
+    echo ""
+    print_warn "检测到公网 443 端口当前尚未被 3x-ui REALITY 监听。"
+    read -rp "是否让 Nginx 临时监听 443，以便你直接浏览器访问 https://${domain}${panel_path:-/} 建好 REALITY 入站？(Y/n): " ans_temp443
+    if [[ ! "${ans_temp443}" =~ ^[nN]$ ]]; then
+      temp_443="y"
+    fi
+  fi
+
   # Build final Nginx config
   local conf_file="${NGINX_CONF_DIR}/${domain}.conf"
   local cert_dir="${SSL_ROOT}/${domain}"
   local site_dir="${SITES_ROOT}/${domain}"
+  local panel_path_no_slash="${panel_path%/}"
+  local sub_path_no_slash="${sub_path%/}"
 
   {
     echo "# newonekey-type: reality-fallback"
@@ -828,9 +841,13 @@ add_reality_site() {
     [[ "${enable_panel}" == "y" ]] && echo "# newonekey-panel: 127.0.0.1:${panel_port}${panel_path}"
     [[ "${enable_sub}" == "y" ]] && echo "# newonekey-sub: 127.0.0.1:${sub_port}${sub_path}"
     echo ""
+    echo "server {"
+    echo "    listen 127.0.0.1:${fallback_port} ssl;"
+    if [[ "${temp_443}" == "y" ]]; then
+      echo "    listen 443 ssl; # newonekey-temp-443"
+      echo "    listen [::]:443 ssl; # newonekey-temp-443"
+    fi
     cat <<EOF
-server {
-    listen 127.0.0.1:${fallback_port} ssl;
     http2 on;
     server_name ${domain};
 
@@ -861,6 +878,9 @@ EOF
       cat <<EOF
 
     # 3x-ui Panel Reverse Proxy
+    location = ${panel_path_no_slash} {
+        return 301 ${panel_path};
+    }
     location ^~ ${panel_path} {
         proxy_pass http://127.0.0.1:${panel_port}${panel_path};
         proxy_http_version 1.1;
@@ -880,6 +900,9 @@ EOF
       cat <<EOF
 
     # 3x-ui Subscription Reverse Proxy
+    location = ${sub_path_no_slash} {
+        return 301 ${sub_path};
+    }
     location ^~ ${sub_path} {
         proxy_pass http://127.0.0.1:${sub_port}${sub_path};
         proxy_http_version 1.1;
@@ -965,7 +988,46 @@ EOF
     echo -e "  订阅根路径    : ${GREEN}${sub_path}${PLAIN}"
     echo -e "  订阅 URL 域名 : ${BLUE}https://${domain}${sub_path}${PLAIN}"
   fi
+  if [[ "${temp_443}" == "y" ]]; then
+    echo ""
+    echo -e "${YELLOW}>>> 临时 443 模式已开启：${PLAIN}"
+    echo -e "  1. 现在即可直接打开 ${BLUE}https://${domain}${panel_path:-/}${PLAIN} 登录 3x-ui，建好上述 443 REALITY 入站并保存。"
+    echo -e "  2. 建好后，回到本脚本运行菜单 ${GREEN}[5. 释放 Nginx 临时 443 端口给 3x-ui REALITY]${PLAIN}，即可无缝移交 443 端口！"
+  fi
   echo -e "${GREEN}==================================================${PLAIN}"
+}
+
+#====================================================
+# Release Temporary Nginx 443 Port for 3x-ui REALITY
+#====================================================
+release_temp_443() {
+  require_root
+  local found=0
+  shopt -s nullglob
+  for f in "${NGINX_CONF_DIR}"/*.conf; do
+    if grep -q "# newonekey-temp-443" "${f}"; then
+      found=1
+      sed -i '/# newonekey-temp-443/d' "${f}"
+      print_ok "已移除临时 443 监听：${f}"
+    fi
+  done
+  shopt -u nullglob
+
+  if [[ "${found}" -eq 0 ]]; then
+    print_warn "未检测到带有临时 443 标记的 Nginx 配置"
+    return 0
+  fi
+
+  nginx -t || die "Nginx 配置检测失败，请检查 ${NGINX_CONF_DIR}"
+  systemctl reload nginx || systemctl restart nginx
+  print_ok "Nginx 已释放 443 端口，仅保留本机回落监听"
+
+  if systemctl list-unit-files 2>/dev/null | grep -q '^x-ui\.service'; then
+    systemctl restart x-ui
+    sleep 2
+    print_ok "已重启 3x-ui，当前 443 端口监听状态："
+    ss -tulnp 2>/dev/null | grep -E '[:.]443[[:space:]]' || print_warn "443 尚未监听，请确认已在 3x-ui 中启用了 443 端口的 REALITY 入站"
+  fi
 }
 
 #====================================================
@@ -1410,30 +1472,32 @@ show_menu() {
   echo -e "  ${GREEN}2.${PLAIN} 安装 / 更新 3x-ui (MHSanaei/3x-ui 官方脚本)"
   echo -e "  ${GREEN}3.${PLAIN} 安装 Nginx (官方源 + 安全基础配置)"
   echo -e "  ${GREEN}4.${PLAIN} 新增 REALITY 自建回落站 + 3x-ui 面板/订阅反代"
-  echo -e "  ${GREEN}5.${PLAIN} 新增通用反代站点 (Docker / 网盘 / 自建应用，填本机端口即用)"
-  echo -e "  ${GREEN}6.${PLAIN} 新增 VLESS + WS + TLS 节点 Nginx 配置 (备用/过 CDN)"
-  echo -e "  ${GREEN}7.${PLAIN} 查看已配置的 Nginx 站点与反代信息"
-  echo -e "  ${GREEN}8.${PLAIN} 删除指定域名 Nginx 配置（可选清理证书）"
-  echo -e "  ${GREEN}9.${PLAIN} 查看 SSL 证书状态 / 手动触发续期"
-  echo -e "  ${GREEN}10.${PLAIN} 单独开启原生内核 BBR"
-  echo -e "  ${GREEN}11.${PLAIN} 更新本脚本"
+  echo -e "  ${GREEN}5.${PLAIN} 释放 Nginx 临时 443 端口给 3x-ui REALITY (建好入站后执行)"
+  echo -e "  ${GREEN}6.${PLAIN} 新增通用反代站点 (Docker / 网盘 / 自建应用，填本机端口即用)"
+  echo -e "  ${GREEN}7.${PLAIN} 新增 VLESS + WS + TLS 节点 Nginx 配置 (备用/过 CDN)"
+  echo -e "  ${GREEN}8.${PLAIN} 查看已配置的 Nginx 站点与反代信息"
+  echo -e "  ${GREEN}9.${PLAIN} 删除指定域名 Nginx 配置（可选清理证书）"
+  echo -e "  ${GREEN}10.${PLAIN} 查看 SSL 证书状态 / 手动触发续期"
+  echo -e "  ${GREEN}11.${PLAIN} 单独开启原生内核 BBR"
+  echo -e "  ${GREEN}12.${PLAIN} 更新本脚本"
   echo -e "  ${GREEN}0.${PLAIN} 退出"
   echo -e "${BLUE}=================================================${PLAIN}"
-  read -rp "请输入选项 [0-11]: " choice
+  read -rp "请输入选项 [0-12]: " choice
   case "${choice}" in
     1) system_init_and_hardening ;;
     2) install_3xui ;;
     3) install_nginx ;;
     4) add_reality_site ;;
-    5) add_proxy_site ;;
-    6) add_ws_site ;;
-    7) list_sites ;;
-    8) delete_site ;;
-    9) renew_ssl_certs ;;
-    10) enable_bbr ;;
-    11) update_script ;;
+    5) release_temp_443 ;;
+    6) add_proxy_site ;;
+    7) add_ws_site ;;
+    8) list_sites ;;
+    9) delete_site ;;
+    10) renew_ssl_certs ;;
+    11) enable_bbr ;;
+    12) update_script ;;
     0) exit 0 ;;
-    *) print_err "无效选项，请输入 0-11" ;;
+    *) print_err "无效选项，请输入 0-12" ;;
   esac
 }
 
